@@ -1,0 +1,8 @@
+[ {
+  "jobId" : "job-2",
+  "taskId" : "job-2-task-1",
+  "imageUrl" : "http://ct.mob0.com/Fonts/CharacterMap/ocraextended.png",
+  "status" : "SUCCESS",
+  "text" : "ABCDEFGHIJKLM\nNOPQRSTUVWXYZ\nabcdefghijklm\nnopqrstuvwxyz\nOl2345b74649\nIQHSZARXK()\n",
+  "error" : null
+} ]
