@@ -3,7 +3,7 @@ package hw1;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
-import java.net.URL;
+import java.net.URI;
 import java.nio.file.Files;
 
 import javax.imageio.ImageIO;
@@ -23,7 +23,7 @@ public class Worker {
         File tempImage = null;
 
         try {
-            BufferedImage image = ImageIO.read(new URL(imageUrl));
+              BufferedImage image = ImageIO.read(URI.create(imageUrl).toURL());
             if (image == null) {
                 throw new IOException("URL did not return a supported image");
             }

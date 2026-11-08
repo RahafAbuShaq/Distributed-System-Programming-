@@ -16,7 +16,11 @@ public class OcrLocal {
         ocr.setDatapath(tessDataFolder.getAbsolutePath());
         ocr.setLanguage("eng");
 
-        File image = new File("C:\\\\Users\\\\rahaf\\\\Desktop\\\\DSP-HW1\\\\ocraextended.png");
+               if (args.length != 1) {
+            System.err.println("Usage: OcrLocal <imageFile>");
+            return;
+        }
+        File image = new File(args[0]);
         String text = ocr.doOCR(image);
 
         System.out.println(text);

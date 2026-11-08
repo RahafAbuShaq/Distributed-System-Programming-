@@ -39,8 +39,8 @@ public class HtmlGenerator {
                         .append(escapeHtml(result.text()))
                         .append("</pre>");
             } else {
-                html.append("<p><a href=\"").append(url)
-                        .append("\">Image</a> ")
+                          html.append("<p><a href=\"").append(url)
+                        .append("\">").append(url).append("</a> ")
                         .append(escapeHtml(result.error()))
                         .append("</p>");
             }
