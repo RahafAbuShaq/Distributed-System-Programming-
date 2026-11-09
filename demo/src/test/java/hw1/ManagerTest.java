@@ -10,8 +10,8 @@ public class ManagerTest {
     @Test
     public void resultsOfTwoJobsDoNotMix() {
         Manager m = new Manager();
-        m.submitJob("job-a", List.of("u1", "u2"));
-        m.submitJob("job-b", List.of("u3"));
+        m.registerJob("job-a", List.of("u1", "u2"));
+        m.registerJob("job-b", List.of("u3"));
 
         m.recordResult(WorkerResult.success("job-b", "job-b-task-1", "u3", "B"));
         m.recordResult(WorkerResult.failure("job-a", "job-a-task-2", "u2", "boom"));
@@ -30,7 +30,7 @@ public class ManagerTest {
     @Test
     public void duplicateResultIsCountedOnce() {
         Manager m = new Manager();
-        m.submitJob("job", List.of("u1", "u2"));
+        m.registerJob("job", List.of("u1", "u2"));
 
         m.recordResult(WorkerResult.success("job", "job-task-1", "u1", "x"));
         m.recordResult(WorkerResult.success("job", "job-task-1", "u1", "x"));

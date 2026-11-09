@@ -7,7 +7,11 @@ import java.util.List;
 public interface QueueService {
 
     // A received message. receiptHandle is needed to delete it after handling.
-    record Received(String body, String receiptHandle) {}
+    record Received(String body, String receiptHandle, int receiveCount) {
+        public Received(String body, String receiptHandle) {
+            this(body, receiptHandle, 1);
+        }
+    }
 
     // Returns the queue id (URL). Creating an existing queue just returns it.
     // visibilityTimeoutSeconds: how long a received message stays hidden;

@@ -68,4 +68,10 @@ public class MessageTest {
     public void unknownTypeIsRejected() {
         Message.fromJson("{\"type\":\"HELLO\"}");
     }
+    
+    @Test
+    public void jobRejectedSurvivesJson() {
+        Message m = new Message.JobRejected("job-1");
+        assertEquals(m, roundTrip(m));
+    }
 }

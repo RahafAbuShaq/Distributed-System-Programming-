@@ -6,6 +6,7 @@ import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.CreateQueueRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteQueueRequest;
+import software.amazon.awssdk.services.sqs.model.MessageSystemAttributeName;
 import software.amazon.awssdk.services.sqs.model.GetQueueUrlRequest;
 import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
 import software.amazon.awssdk.services.sqs.model.QueueDoesNotExistException;
@@ -55,7 +56,7 @@ public class SqsQueueService implements QueueService {
                 .build());
     }
 
-    @Override
+        @Override
     public List<Received> receive(String queueId, int maxMessages, int waitSeconds) {
         if (maxMessages < 1 || maxMessages > 10) {
             throw new IllegalArgumentException("maxMessages must be 1..10 (SQS limit)");
@@ -67,10 +68,20 @@ public class SqsQueueService implements QueueService {
                         .queueUrl(queueId)
                         .maxNumberOfMessages(maxMessages)
                         .waitTimeSeconds(waitSeconds) // long polling: fewer, cheaper requests
+                        .messageSystemAttributeNames(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT)
                         .build())
                 .messages().stream()
-                .map(m -> new Received(m.body(), m.receiptHandle()))
+                .map(m -> new Received(m.body(), m.receiptHandle(), receiveCount(m)))
                 .toList();
+    }
+
+    // How many times SQS delivered this message (1 if SQS did not say).
+    private static int receiveCount(software.amazon.awssdk.services.sqs.model.Message m) {
+        try {
+            return Integer.parseInt(m.attributes().get(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT));
+        } catch (NumberFormatException e) {
+            return 1;
+        }
     }
 
     @Override

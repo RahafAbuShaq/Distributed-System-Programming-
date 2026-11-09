@@ -1,0 +1,19 @@
+# Maven build output (rebuilt by mvn)
+target/
+
+# Local run leftovers
+*.summary.json
+
+# Never commit AWS keys, key pairs or env files
+*.pem
+*.ppk
+.aws/
+credentials
+.env
+*.env
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.idea/
+*.iml

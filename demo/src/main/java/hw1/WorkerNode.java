@@ -7,13 +7,17 @@ import java.util.function.Function;
 // receive task -> OCR -> send result -> delete task. Repeat.
 public class WorkerNode {
 
-    static final int WAIT_SECONDS = 20; // SQS long polling maximum
+    static final int WAIT_SECONDS = 20;           // SQS long polling maximum
+    static final int MAX_FAILURES_IN_A_ROW = 10;  
+    static final int MAX_ATTEMPTS = 3;            
 
     private final QueueService queues;
     private final String tasksQueue;
     private final String resultsQueue;
     private final Function<WorkerTask, WorkerResult> processor;
     private volatile boolean running = true;
+
+    long pauseMillis = 1000; // wait after a failure (grows each time); tests set 0
 
     // processor is the real OCR (worker::processImage), or a fake one in tests
     public WorkerNode(QueueService queues, String tasksQueue, String resultsQueue,
@@ -24,9 +28,26 @@ public class WorkerNode {
         this.processor = processor;
     }
 
+    // Survives short network/SQS problems; gives up after many failures in a row.
     public void run() {
+        int failuresInARow = 0;
         while (running && !Thread.currentThread().isInterrupted()) {
-            handleOne(WAIT_SECONDS);
+            try {
+                handleOne(WAIT_SECONDS);
+                failuresInARow = 0;
+            } catch (RuntimeException e) {
+                failuresInARow++;
+                System.err.println("Worker loop error " + failuresInARow + ": " + e.getMessage());
+                if (failuresInARow >= MAX_FAILURES_IN_A_ROW) {
+                    System.err.println("Too many errors in a row, worker stops");
+                    return;
+                }
+                try {
+                    Thread.sleep(pauseMillis * failuresInARow);
+                } catch (InterruptedException stop) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 
@@ -58,14 +79,20 @@ public class WorkerNode {
             return true;
         }
 
-        WorkerTask task = ocrTask.task();
+              WorkerTask task = ocrTask.task();
         WorkerResult result;
-        try {
-            result = processor.apply(task);
-        } catch (Exception e) {
-            // Recover: report the error to the manager and continue (PDF requirement).
+        if (msg.receiveCount() > MAX_ATTEMPTS) {
+          
             result = WorkerResult.failure(task.jobId(), task.taskId(), task.imageUrl(),
-                    e.getClass().getSimpleName() + ": " + e.getMessage());
+                    "Gave up after " + MAX_ATTEMPTS + " attempts (the image stalls or crashes workers)");
+        } else {
+            try {
+                result = processor.apply(task);
+            } catch (Exception | Error e) {
+              
+                result = WorkerResult.failure(task.jobId(), task.taskId(), task.imageUrl(),
+                        Worker.shortDescription(e));
+            }
         }
 
         queues.send(resultsQueue, Message.toJson(new Message.OcrResult(result)));

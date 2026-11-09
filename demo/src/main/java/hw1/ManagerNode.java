@@ -10,35 +10,46 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 // The manager from the assignment, on top of QueueService / StorageService / WorkerLauncher.
 // Client requests and worker results are handled in parallel (two loops + a job pool).
+// Decision A: each manager has its own 3 queues and its own workers, and publishes its load.
 public class ManagerNode {
 
-    static final int WAIT_SECONDS = 20; // SQS long polling maximum
+    static final int WAIT_SECONDS = 20;                  // SQS long polling maximum
+    static final long CHECK_EVERY_MILLIS = 30_000;       // how often the workers are checked
+    static final long IDLE_WORKERS_MILLIS = 5 * 60_000;  // no client this long -> stop own workers
 
     private final QueueService queues;
     private final StorageService storage;
     private final WorkerLauncher launcher;
+    private final LoadReporter load;
     private final String requestsQueue;
     private final String tasksQueue;
     private final String resultsQueue;
     private final Executor jobStarter;
 
-    private final Manager tracker = new Manager();                         // tested job tracking
-    private final Map<String, String> replyQueues = new ConcurrentHashMap<>(); // jobId -> client queue
+    private final Manager tracker = new Manager();                             // tested job tracking
+    private final Map<String, String> replyQueues = new ConcurrentHashMap<>();    // jobId -> client queue
+    private final Map<String, Integer> filesPerWorker = new ConcurrentHashMap<>(); // jobId -> worker-files-n
     private final AtomicInteger startsInProgress = new AtomicInteger();
     private volatile boolean terminating = false;
 
+    // Used only by maintainWorkers (one thread).
+    private long lastCheck = -1;
+    private long idleSince = -1;
+
     public ManagerNode(QueueService queues, StorageService storage, WorkerLauncher launcher,
-            String requestsQueue, String tasksQueue, String resultsQueue) {
-        this(queues, storage, launcher, requestsQueue, tasksQueue, resultsQueue,
+            LoadReporter load, String requestsQueue, String tasksQueue, String resultsQueue) {
+        this(queues, storage, launcher, load, requestsQueue, tasksQueue, resultsQueue,
                 Executors.newFixedThreadPool(4));
     }
 
     // Tests pass Runnable::run, so a new job starts at once in the same thread.
     ManagerNode(QueueService queues, StorageService storage, WorkerLauncher launcher,
-            String requestsQueue, String tasksQueue, String resultsQueue, Executor jobStarter) {
+            LoadReporter load, String requestsQueue, String tasksQueue, String resultsQueue,
+            Executor jobStarter) {
         this.queues = queues;
         this.storage = storage;
         this.launcher = launcher;
+        this.load = load;
         this.requestsQueue = requestsQueue;
         this.tasksQueue = tasksQueue;
         this.resultsQueue = resultsQueue;
@@ -47,6 +58,7 @@ public class ManagerNode {
 
     // Runs until terminate was received and every job was answered.
     public void run() throws InterruptedException {
+        reportLoad(); // 0 clients: a new manager is available
         Thread requests = new Thread(() -> {
             while (!terminating) {
                 try {
@@ -61,6 +73,7 @@ public class ManagerNode {
         while (!readyToShutDown()) {
             try {
                 handleResults(WAIT_SECONDS);
+                maintainWorkers(System.currentTimeMillis());
             } catch (RuntimeException e) {
                 System.err.println("Result loop error: " + e.getMessage());
             }
@@ -73,7 +86,7 @@ public class ManagerNode {
 
     public boolean handleOneRequest(int waitSeconds) {
         if (terminating) {
-            return false; // after terminate: new requests stay in the queue, not accepted
+            return false; // after terminate: not accepted; answered with JobRejected in shutdown()
         }
         List<QueueService.Received> got = queues.receive(requestsQueue, 1, waitSeconds);
         if (got.isEmpty()) {
@@ -128,11 +141,18 @@ public class ManagerNode {
                 return;
             }
             replyQueues.put(jobId, job.replyQueueUrl());
+            filesPerWorker.put(jobId, job.workerFilesN());
+            reportLoad(); // one more client
 
             for (WorkerTask task : tasks) {
                 queues.send(tasksQueue, Message.toJson(new Message.OcrTask(task)));
             }
-            startWorkersFor(urls.size(), job.workerFilesN());
+            try {
+                startWorkersFor(urls.size(), job.workerFilesN());
+            } catch (RuntimeException e) {
+                // "if possible": the job still runs, maintainWorkers() tries again later.
+                System.err.println("Could not start workers now: " + e.getMessage());
+            }
 
             if (tasks.isEmpty()) {
                 finishJob(jobId);
@@ -145,6 +165,8 @@ public class ManagerNode {
             if (registered) {
                 tracker.removeJob(jobId);
                 replyQueues.remove(jobId);
+                filesPerWorker.remove(jobId);
+                reportLoad(); // that client is no longer served
             }
             // summaryKey == null tells the client that its job failed.
             sendDone(job.replyQueueUrl(), new Message.JobDone(jobId, null));
@@ -160,6 +182,47 @@ public class ManagerNode {
                 launcher.startWorkers(toStart);
             }
         }
+    }
+
+    // ---------- keeping the right number of workers ----------
+
+    // Called regularly from the results loop, at most every CHECK_EVERY_MILLIS.
+    // Both jobs belong to the manager (the PDF: turning workers off is the manager's job):
+    // 1) open tasks and too few workers (one crashed, or there was no room) -> start more, if possible;
+    // 2) no client for IDLE_WORKERS_MILLIS -> stop own workers: no idle cost, room under the 19 limit.
+    void maintainWorkers(long nowMillis) {
+        if (lastCheck >= 0 && nowMillis - lastCheck < CHECK_EVERY_MILLIS) {
+            return;
+        }
+        lastCheck = nowMillis;
+        try {
+            if (tracker.activeJobCount() > 0 || startsInProgress.get() > 0) {
+                idleSince = -1;
+                synchronized (launcher) {
+                    int toStart = workersNeededNow() - launcher.runningWorkers();
+                    if (toStart > 0) {
+                        launcher.startWorkers(toStart);
+                    }
+                }
+            } else if (idleSince < 0) {
+                idleSince = nowMillis;
+            } else if (nowMillis - idleSince >= IDLE_WORKERS_MILLIS && launcher.runningWorkers() > 0) {
+                System.out.println("No clients for a while: stopping my workers");
+                launcher.terminateAllWorkers();
+            }
+        } catch (RuntimeException e) {
+            System.err.println("Worker check failed, will try again: " + e.getMessage());
+        }
+    }
+
+    // The m-k rule on what is left: each job needs ceil(open tasks / its n); take the largest.
+    int workersNeededNow() {
+        int needed = 0;
+        for (String jobId : tracker.activeJobIds()) {
+            int filesN = filesPerWorker.getOrDefault(jobId, Integer.MAX_VALUE);
+            needed = Math.max(needed, Math.ceilDiv(tracker.pendingTasks(jobId), filesN));
+        }
+        return Math.min(needed, WorkerLauncher.MAX_WORKERS);
     }
 
     // ---------- worker results ----------
@@ -210,6 +273,8 @@ public class ManagerNode {
             sendDone(replyQueue, new Message.JobDone(jobId, null));
         } finally {
             tracker.removeJob(jobId);
+            filesPerWorker.remove(jobId);
+            reportLoad(); // one client less
         }
     }
 
@@ -221,6 +286,18 @@ public class ManagerNode {
             queues.send(replyQueue, Message.toJson(done));
         } catch (RuntimeException e) {
             System.err.println("Client of " + done.jobId() + " is gone: " + e.getMessage());
+        }
+    }
+
+    // ---------- load (for manager-clients-n) ----------
+
+    // synchronized + reading the count inside: the last report is always the current number.
+    private synchronized void reportLoad() {
+        try {
+            load.reportActiveClients(tracker.activeJobCount());
+        } catch (RuntimeException e) {
+            // Publishing the load must never break a job.
+            System.err.println("Could not publish load: " + e.getMessage());
         }
     }
 
@@ -236,9 +313,42 @@ public class ManagerNode {
     }
 
     public void shutdown() {
+        rejectWaitingRequests();      // decision A: no other manager reads our requests queue
         launcher.terminateAllWorkers();
+        deleteOwnQueues();            // clean up: this manager's 3 queues
         if (jobStarter instanceof ExecutorService pool) {
             pool.shutdown();
+        }
+    }
+
+    // Requests that arrived after terminate: tell each client to go to another manager.
+    private void rejectWaitingRequests() {
+        while (true) {
+            List<QueueService.Received> got = queues.receive(requestsQueue, 10, 0);
+            if (got.isEmpty()) {
+                return;
+            }
+            for (QueueService.Received msg : got) {
+                try {
+                    if (Message.fromJson(msg.body()) instanceof Message.NewJob job) {
+                        queues.send(job.replyQueueUrl(),
+                                Message.toJson(new Message.JobRejected(job.jobId())));
+                    }
+                } catch (RuntimeException e) {
+                    System.err.println("Could not reject a waiting request: " + e.getMessage());
+                }
+                queues.delete(requestsQueue, msg.receiptHandle());
+            }
+        }
+    }
+
+    private void deleteOwnQueues() {
+        for (String queue : List.of(requestsQueue, tasksQueue, resultsQueue)) {
+            try {
+                queues.deleteQueue(queue);
+            } catch (RuntimeException e) {
+                System.err.println("Could not delete queue " + queue + ": " + e.getMessage());
+            }
         }
     }
 

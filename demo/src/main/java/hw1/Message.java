@@ -12,7 +12,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
         @JsonSubTypes.Type(value = Message.Terminate.class, name = "TERMINATE"),
         @JsonSubTypes.Type(value = Message.OcrTask.class, name = "OCR_TASK"),
         @JsonSubTypes.Type(value = Message.OcrResult.class, name = "OCR_RESULT"),
-        @JsonSubTypes.Type(value = Message.JobDone.class, name = "JOB_DONE")
+        @JsonSubTypes.Type(value = Message.JobDone.class, name = "JOB_DONE"),
+        @JsonSubTypes.Type(value = Message.JobRejected.class, name = "JOB_REJECTED")
 })
 public sealed interface Message {
 
@@ -33,6 +34,7 @@ public sealed interface Message {
 
     // manager -> one client: summary file is in S3 at summaryKey
     record JobDone(String jobId, String summaryKey) implements Message {}
+      record JobRejected(String jobId) implements Message {}
 
     static String toJson(Message message) {
         try {

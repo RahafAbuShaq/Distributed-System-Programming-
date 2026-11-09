@@ -29,11 +29,13 @@ public class Ec2WorkerLauncherTest {
         static class Vm {
             final String id;
             final String role;
+            final String owner; // value of the ManagerId tag (null = no such tag)
             String state = "running";
 
-            Vm(String id, String role) {
+            Vm(String id, String role, String owner) {
                 this.id = id;
                 this.role = role;
+                this.owner = owner;
             }
         }
 
@@ -42,8 +44,13 @@ public class Ec2WorkerLauncherTest {
         int runCalls = 0;
         private int nextId = 1;
 
+        // Default owner is "m1" = the manager under test.
         Vm add(String role) {
-            Vm vm = new Vm("i-" + nextId++, role);
+            return add(role, "m1");
+        }
+
+        Vm add(String role, String owner) {
+            Vm vm = new Vm("i-" + nextId++, role, owner);
             vms.add(vm);
             return vm;
         }
@@ -61,6 +68,7 @@ public class Ec2WorkerLauncherTest {
         public DescribeInstancesResponse describeInstances(DescribeInstancesRequest r) {
             List<String> states = List.of();
             String role = null;
+            String owner = null;
             for (Filter f : r.filters()) {
                 if (f.name().equals("instance-state-name")) {
                     states = f.values();
@@ -68,12 +76,17 @@ public class Ec2WorkerLauncherTest {
                 if (f.name().equals("tag:" + CloudNames.ROLE_TAG)) {
                     role = f.values().get(0);
                 }
+                if (f.name().equals("tag:" + CloudNames.MANAGER_ID_TAG)) {
+                    owner = f.values().get(0);
+                }
             }
             final List<String> wantedStates = states;
             final String wantedRole = role;
+            final String wantedOwner = owner;
             List<Instance> found = vms.stream()
                     .filter(vm -> wantedStates.contains(vm.state))
                     .filter(vm -> wantedRole == null || wantedRole.equals(vm.role))
+                    .filter(vm -> wantedOwner == null || wantedOwner.equals(vm.owner))
                     .map(vm -> Instance.builder().instanceId(vm.id).build())
                     .toList();
             return DescribeInstancesResponse.builder()
@@ -85,9 +98,11 @@ public class Ec2WorkerLauncherTest {
         public RunInstancesResponse runInstances(RunInstancesRequest r) {
             lastRun = r;
             runCalls++;
-            String role = r.tagSpecifications().get(0).tags().get(0).value();
+            List<Tag> tags = r.tagSpecifications().get(0).tags();
+            String role = tagValue(tags, CloudNames.ROLE_TAG);
+            String owner = tagValue(tags, CloudNames.MANAGER_ID_TAG);
             for (int i = 0; i < r.maxCount(); i++) {
-                add(role);
+                add(role, owner);
             }
             return RunInstancesResponse.builder().build();
         }
@@ -101,20 +116,25 @@ public class Ec2WorkerLauncherTest {
             }
             return TerminateInstancesResponse.builder().build();
         }
+
+        static String tagValue(List<Tag> tags, String key) {
+            return tags.stream().filter(t -> t.key().equals(key))
+                    .map(Tag::value).findFirst().orElse(null);
+        }
     }
 
     private static final String SCRIPT = "#!/bin/bash\necho start worker\n";
 
     private final FakeEc2Client fake = new FakeEc2Client();
     private final Ec2WorkerLauncher launcher = new Ec2WorkerLauncher(
-            fake, "ami-123", InstanceType.T2_MICRO, "LabInstanceProfile", SCRIPT);
+            fake, "m1", "ami-123", InstanceType.T2_MICRO, "LabInstanceProfile", SCRIPT);
 
     @Test
-    public void startRequestHasTagRoleScriptAndTerminateOnShutdown() {
+    public void startRequestHasTagsScriptAndTerminateOnShutdown() {
         launcher.startWorkers(2);
 
         RunInstancesRequest r = fake.lastRun;
-        assertEquals(2, (int) r.minCount());
+        assertEquals(1, (int) r.minCount()); 
         assertEquals(2, (int) r.maxCount());
         assertEquals("ami-123", r.imageId());
         assertEquals(InstanceType.T2_MICRO, r.instanceType());
@@ -122,9 +142,9 @@ public class Ec2WorkerLauncherTest {
         assertEquals(ShutdownBehavior.TERMINATE, r.instanceInitiatedShutdownBehavior());
         assertEquals(SCRIPT, new String(Base64.getDecoder().decode(r.userData()), StandardCharsets.UTF_8));
 
-        Tag tag = r.tagSpecifications().get(0).tags().get(0);
-        assertEquals(CloudNames.ROLE_TAG, tag.key());
-        assertEquals(CloudNames.WORKER_ROLE, tag.value());
+        List<Tag> tags = r.tagSpecifications().get(0).tags();
+        assertEquals(CloudNames.WORKER_ROLE, FakeEc2Client.tagValue(tags, CloudNames.ROLE_TAG));
+        assertEquals("m1", FakeEc2Client.tagValue(tags, CloudNames.MANAGER_ID_TAG));
 
         assertEquals(2, launcher.runningWorkers());
     }
@@ -143,7 +163,7 @@ public class Ec2WorkerLauncherTest {
     public void neverMoreThan19InstancesInTheAccount() {
         fake.add(CloudNames.MANAGER_ROLE);
         for (int i = 0; i < 16; i++) {
-            fake.add(null); // other machines in the account count too
+            fake.add(null, null); // other machines in the account count too
         }
 
         launcher.startWorkers(5);
@@ -154,7 +174,7 @@ public class Ec2WorkerLauncherTest {
     @Test
     public void atTheLimitNothingIsStarted() {
         for (int i = 0; i < 19; i++) {
-            fake.add(null);
+            fake.add(null, null);
         }
 
         launcher.startWorkers(3);
@@ -177,5 +197,44 @@ public class Ec2WorkerLauncherTest {
     public void startingZeroWorkersCallsNothing() {
         launcher.startWorkers(0);
         assertEquals(0, fake.runCalls);
+    }
+
+
+    @Test
+    public void workersOfAnotherManagerAreNotCounted() {
+        fake.add(CloudNames.WORKER_ROLE, "m1");
+        fake.add(CloudNames.WORKER_ROLE, "m2");
+        fake.add(CloudNames.WORKER_ROLE, "m2");
+
+        assertEquals(1, launcher.runningWorkers());
+    }
+
+    @Test
+    public void terminateLeavesAnotherManagersWorkersRunning() {
+        FakeEc2Client.Vm other = fake.add(CloudNames.WORKER_ROLE, "m2");
+        launcher.startWorkers(2);
+
+        launcher.terminateAllWorkers();
+
+        assertEquals(0, launcher.runningWorkers());
+        assertEquals("running", other.state);
+    }
+
+    @Test
+    public void anotherManagersMachinesStillCountForTheLimit() {
+        fake.add(CloudNames.MANAGER_ROLE, "m2");
+        for (int i = 0; i < 17; i++) {
+            fake.add(CloudNames.WORKER_ROLE, "m2");
+        }
+
+        launcher.startWorkers(5);
+
+        assertEquals(1, (int) fake.lastRun.maxCount()); // 19 - 18 = 1
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void invalidManagerIdIsRejected() {
+        new Ec2WorkerLauncher(fake, "bad id", "ami-123", InstanceType.T2_MICRO,
+                "LabInstanceProfile", SCRIPT);
     }
 }

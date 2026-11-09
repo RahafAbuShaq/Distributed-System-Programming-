@@ -9,7 +9,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
 // A queue in memory, for tests without AWS. Behaves like SQS where it matters:
-// a received message is hidden, and comes back if it is not deleted in time.
+// a received message is hidden, and comes back if it is not deleted in time;
+// each message counts how many times it was received.
 public class InMemoryQueueService implements QueueService {
 
     private final LongSupplier clockMillis;
@@ -92,6 +93,7 @@ public class InMemoryQueueService implements QueueService {
         private final String body;
         private long invisibleUntil = 0;
         private String receiptHandle = null;
+        private int receives = 0;
 
         private Entry(String body) {
             this.body = body;
@@ -120,7 +122,8 @@ public class InMemoryQueueService implements QueueService {
                 if (e.invisibleUntil <= now) {
                     e.invisibleUntil = now + visibilityMillis;
                     e.receiptHandle = UUID.randomUUID().toString(); // new handle each receive
-                    out.add(new Received(e.body, e.receiptHandle));
+                    e.receives++;
+                    out.add(new Received(e.body, e.receiptHandle, e.receives));
                 }
             }
             return out;

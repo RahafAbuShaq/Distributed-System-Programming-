@@ -88,4 +88,13 @@ public class InMemoryQueueServiceTest {
     public void moreThanTenMessagesPerReceiveIsRejected() {
         sqs.receive(q, 11, 0);
     }
+    
+    @Test
+    public void receiveCountGrowsEachTimeTheMessageComesBack() {
+        sqs.send(q, "image-1");
+        assertEquals(1, sqs.receive(q, 1, 0).get(0).receiveCount());
+
+        now.addAndGet(301_000);
+        assertEquals(2, sqs.receive(q, 1, 0).get(0).receiveCount());
+    }
 }

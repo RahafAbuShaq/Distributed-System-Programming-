@@ -3,6 +3,7 @@ package hw1;
 import static org.junit.Assert.*;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
 import org.junit.Before;
@@ -10,14 +11,35 @@ import org.junit.Test;
 
 public class ManagerNodeTest {
 
-    // Counts workers instead of starting EC2 machines.
-    static class FakeLauncher implements WorkerLauncher {
+       static class FakeLauncher implements WorkerLauncher {
         int running = 0;
         boolean terminated = false;
+        boolean failStart = false; // pretend EC2 has no capacity right now
 
         public int runningWorkers() { return running; }
-        public void startWorkers(int count) { running += count; }
+
+        public void startWorkers(int count) {
+            if (failStart) {
+                throw new RuntimeException("InsufficientInstanceCapacity");
+            }
+            running += count;
+        }
+
         public void terminateAllWorkers() { running = 0; terminated = true; }
+    }
+    // Records every load the manager publishes, instead of writing an EC2 tag.
+    static class RecordingLoad implements LoadReporter {
+        final List<Integer> reports = new ArrayList<>();
+        boolean fail = false;
+
+        public void reportActiveClients(int count) {
+            if (fail) {
+                throw new RuntimeException("EC2 is not answering");
+            }
+            reports.add(count);
+        }
+
+        int last() { return reports.get(reports.size() - 1); }
     }
 
     private final Function<WorkerTask, WorkerResult> fakeOcr = task ->
@@ -26,6 +48,7 @@ public class ManagerNodeTest {
     private InMemoryQueueService sqs;
     private InMemoryStorageService storage;
     private FakeLauncher launcher;
+    private RecordingLoad load;
     private String requests, tasks, results;
     private ManagerNode manager;
 
@@ -34,10 +57,12 @@ public class ManagerNodeTest {
         sqs = new InMemoryQueueService();
         storage = new InMemoryStorageService();
         launcher = new FakeLauncher();
-        requests = sqs.createQueue(CloudNames.MANAGER_REQUESTS_QUEUE, 60);
-        tasks = sqs.createQueue(CloudNames.WORKER_TASKS_QUEUE, 300);
-        results = sqs.createQueue(CloudNames.WORKER_RESULTS_QUEUE, 60);
-        manager = new ManagerNode(sqs, storage, launcher, requests, tasks, results, Runnable::run);
+        load = new RecordingLoad();
+        requests = sqs.createQueue(CloudNames.managerRequestsQueue("m1"), 60);
+        tasks = sqs.createQueue(CloudNames.managerTasksQueue("m1"), 300);
+        results = sqs.createQueue(CloudNames.managerResultsQueue("m1"), 60);
+        manager = new ManagerNode(sqs, storage, launcher, load,
+                requests, tasks, results, Runnable::run);
     }
 
     // What the local application will do: upload input, create reply queue, send NEW_JOB.
@@ -56,7 +81,7 @@ public class ManagerNodeTest {
         }
     }
 
-       private Message.JobDone takeDone(String replyQueue) {
+    private Message.JobDone takeDone(String replyQueue) {
         List<QueueService.Received> got = sqs.receive(replyQueue, 1, 0);
         assertEquals("expected one done message", 1, got.size());
         sqs.delete(replyQueue, got.get(0).receiptHandle()); // like the real client
@@ -145,9 +170,8 @@ public class ManagerNodeTest {
         assertTrue(manager.isTerminating());
         assertFalse("job still running", manager.readyToShutDown());
 
-        submit("job-late", "http://x/9.png\n", 1);
+        String lateReply = submit("job-late", "http://x/9.png\n", 1);
         assertFalse(manager.handleOneRequest(0));          // not accepted
-        assertEquals(1, sqs.messageCount(requests));       // stays for the next manager
 
         runWorkersUntilQueueEmpty();
         manager.handleResults(0);
@@ -156,6 +180,16 @@ public class ManagerNodeTest {
         assertTrue(manager.readyToShutDown());
         manager.shutdown();
         assertTrue(launcher.terminated);
+
+        // Decision A: no "next manager" reads this queue, so the late client is told to go elsewhere.
+        List<QueueService.Received> got = sqs.receive(lateReply, 1, 0);
+        assertEquals(1, got.size());
+        assertEquals(new Message.JobRejected("job-late"), Message.fromJson(got.get(0).body()));
+
+        // The manager removes its own 3 queues.
+        assertNull(sqs.findQueue(requests));
+        assertNull(sqs.findQueue(tasks));
+        assertNull(sqs.findQueue(results));
     }
 
     @Test
@@ -172,5 +206,107 @@ public class ManagerNodeTest {
 
         assertEquals(0, sqs.messageCount(reply));     // no second done message
         assertEquals(0, sqs.messageCount(results));   // and the duplicate was removed
+    }
+
+    // ---------- load published for manager-clients-n ----------
+
+    @Test
+    public void loadGoesUpWithClientsAndBackToZeroWhenTheyFinish() throws Exception {
+        submit("job-a", "http://a/1.png\n", 1);
+        submit("job-b", "http://b/1.png\n", 1);
+
+        manager.handleOneRequest(0);
+        assertEquals(1, load.last());
+        manager.handleOneRequest(0);
+        assertEquals(2, load.last());
+
+        runWorkersUntilQueueEmpty();
+        manager.handleResults(0);
+
+        assertEquals(0, load.last());
+        assertEquals(List.of(1, 2, 1, 0), load.reports);
+    }
+
+    @Test
+    public void jobThatFailsBeforeStartingIsNotCountedAsClient() {
+        String reply = sqs.createQueue(CloudNames.clientQueueName("job-x"), 30);
+        sqs.send(requests, Message.toJson(
+                new Message.NewJob("job-x", CloudNames.inputKey("job-x"), reply, 2)));
+
+        manager.handleOneRequest(0); // input file is missing
+
+        assertTrue(load.reports.isEmpty()); // never published as a served client
+    }
+
+    @Test
+    public void brokenLoadPublishingDoesNotBreakTheJob() throws Exception {
+        load.fail = true;
+        String reply = submit("job-a", "http://x/1.png\n", 1);
+
+        manager.handleOneRequest(0);
+        runWorkersUntilQueueEmpty();
+        manager.handleResults(0);
+
+        assertNotNull(takeDone(reply).summaryKey()); // client still gets its result
+    }
+    
+    // ---------- keeping the right number of workers ----------
+
+    @Test
+    public void crashedWorkerIsReplacedWhileThereIsWork() throws Exception {
+        submit("job-a", "http://x/1\nhttp://x/2\nhttp://x/3\nhttp://x/4\n", 2);
+        manager.handleOneRequest(0);
+        assertEquals(2, launcher.running);    // ceil(4 / 2)
+
+        launcher.running = 1;                 // one worker machine died
+        manager.maintainWorkers(0);
+
+        assertEquals(2, launcher.running);    // replaced
+    }
+
+    @Test
+    public void failedWorkerStartDoesNotFailTheJob() throws Exception {
+        String reply = submit("job-a", "http://x/1.png\n", 1);
+        launcher.failStart = true;
+
+        manager.handleOneRequest(0);
+
+        assertEquals(1, manager.activeJobs());          // job still running
+        assertEquals(0, sqs.messageCount(reply));        // client NOT told "failed"
+        assertEquals(1, sqs.messageCount(tasks));        // its task is waiting
+
+        launcher.failStart = false;                     // capacity is back
+        manager.maintainWorkers(0);
+        assertEquals(1, launcher.running);              // started on the next check
+    }
+
+    @Test
+    public void idleManagerStopsItsWorkersAfterAWhile() throws Exception {
+        String reply = submit("job-a", "http://x/1.png\n", 1);
+        manager.handleOneRequest(0);
+        runWorkersUntilQueueEmpty();
+        manager.handleResults(0);
+        takeDone(reply);                                 // no client any more
+        assertEquals(1, launcher.running);
+
+        manager.maintainWorkers(0);                                       // idle starts
+        manager.maintainWorkers(ManagerNode.IDLE_WORKERS_MILLIS - 60_000);
+        assertFalse("not yet", launcher.terminated);
+
+        manager.maintainWorkers(ManagerNode.IDLE_WORKERS_MILLIS + 1);
+        assertTrue(launcher.terminated);
+        assertEquals(0, launcher.running);
+    }
+
+    @Test
+    public void workersAreNotStoppedWhileThereIsWork() throws Exception {
+        submit("job-a", "http://x/1.png\n", 1);
+        manager.handleOneRequest(0);
+
+        manager.maintainWorkers(0);
+        manager.maintainWorkers(ManagerNode.IDLE_WORKERS_MILLIS * 3);
+
+        assertFalse(launcher.terminated);
+        assertEquals(1, launcher.running);
     }
 }

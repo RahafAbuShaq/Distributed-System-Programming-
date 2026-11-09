@@ -1,41 +1,23 @@
 package hw1;
 
-import java.io.IOException;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.BlockingQueue;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.LinkedBlockingQueue;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-
+// Job tracking inside the manager: the tasks of each client job and the results that arrived.
+// Results of different jobs never mix; a duplicate result (same taskId) is counted once.
 public class Manager {
 
-    //Manager’s local flow: queue tasks for Workers, 
-    //collect each result under its jobId, 
-    //and allow a second job to be submitted before the first one finishes.
-    private final BlockingQueue<WorkerTask> workerTasks
-            = new LinkedBlockingQueue<>();
+    private final ConcurrentMap<String, JobProgress> jobs = new ConcurrentHashMap<>();
 
-    private final ConcurrentMap<String, JobProgress> jobs
-            = new ConcurrentHashMap<>();
-
-       // Local mode: track the job AND put its tasks in the in-memory queue.
-    public void submitJob(String jobId, List<String> imageUrls) {
-        workerTasks.addAll(registerJob(jobId, imageUrls));
-    }
-
-    // Cloud mode: only track the job. The caller sends the tasks to SQS.
+    // Track a new job. The caller (ManagerNode) sends the returned tasks to SQS.
     public List<WorkerTask> registerJob(String jobId, List<String> imageUrls) {
         List<WorkerTask> tasks = createTasks(jobId, imageUrls);
-
-        JobProgress progress = new JobProgress(tasks);
-        if (jobs.putIfAbsent(jobId, progress) != null) {
+        if (jobs.putIfAbsent(jobId, new JobProgress(tasks)) != null) {
             throw new IllegalArgumentException("Job ID already exists: " + jobId);
         }
-
         return tasks;
     }
 
@@ -49,17 +31,21 @@ public class Manager {
         return jobs.size();
     }
 
-    public WorkerTask takeNextTask() throws InterruptedException {
-        return workerTasks.take();
+    public Set<String> activeJobIds() {
+        return Set.copyOf(jobs.keySet());
+    }
+
+    // Images of this job that have no result yet (0 for an unknown job).
+    public int pendingTasks(String jobId) {
+        JobProgress progress = jobs.get(jobId);
+        return progress == null ? 0 : progress.pending();
     }
 
     public void recordResult(WorkerResult result) {
         JobProgress progress = jobs.get(result.jobId());
         if (progress == null) {
-            throw new IllegalArgumentException(
-                    "Unknown job ID: " + result.jobId());
+            throw new IllegalArgumentException("Unknown job ID: " + result.jobId());
         }
-
         progress.add(result);
     }
 
@@ -73,88 +59,53 @@ public class Manager {
         if (progress == null) {
             throw new IllegalArgumentException("Unknown job ID: " + jobId);
         }
-
         return progress.getResults();
     }
 
-    private List<WorkerTask> createTasks(
-            String jobId, List<String> imageUrls) {
+    private List<WorkerTask> createTasks(String jobId, List<String> imageUrls) {
         List<WorkerTask> tasks = new ArrayList<>();
-
         for (int i = 0; i < imageUrls.size(); i++) {
             String taskId = jobId + "-task-" + (i + 1);
             tasks.add(new WorkerTask(jobId, taskId, imageUrls.get(i)));
         }
-
         return tasks;
-    }
-
-    public void awaitJob(String jobId) throws InterruptedException {
-        JobProgress progress = jobs.get(jobId);
-        if (progress == null) {
-            throw new IllegalArgumentException("Unknown job ID: " + jobId);
-        }
-
-        progress.await();
-    }
-
-    public void writeSummary(String jobId, Path summaryPath) throws IOException {
-        if (!isJobComplete(jobId)) {
-            throw new IllegalStateException(
-                    "Job is not complete yet: " + jobId);
-        }
-
-        ObjectMapper mapper = new ObjectMapper();
-        mapper.writerWithDefaultPrettyPrinter()
-                .writeValue(summaryPath.toFile(), getResults(jobId));
     }
 
     private static class JobProgress {
 
-        private final List<String> taskIds;
-        private final java.util.Set<String> expectedTaskIds;
-        private final java.util.concurrent.CountDownLatch completed;
-        private final ConcurrentMap<String, WorkerResult> results
-                = new ConcurrentHashMap<>();
+        private final List<String> taskIds;                 // input order, for the summary
+        private final Set<String> expectedTaskIds;
+        private final ConcurrentMap<String, WorkerResult> results = new ConcurrentHashMap<>();
 
         private JobProgress(List<WorkerTask> tasks) {
-            this.taskIds = tasks.stream()
-                    .map(WorkerTask::taskId)
-                    .toList();
-            this.expectedTaskIds = java.util.Set.copyOf(taskIds);
-            this.completed = new java.util.concurrent.CountDownLatch(tasks.size());
+            this.taskIds = tasks.stream().map(WorkerTask::taskId).toList();
+            this.expectedTaskIds = Set.copyOf(taskIds);
         }
 
         private void add(WorkerResult result) {
             if (!expectedTaskIds.contains(result.taskId())) {
-                throw new IllegalArgumentException(
-                        "Unexpected task ID: " + result.taskId());
+                throw new IllegalArgumentException("Unexpected task ID: " + result.taskId());
             }
+            results.putIfAbsent(result.taskId(), result); // first result of a taskId wins
+        }
 
-            if (results.putIfAbsent(result.taskId(), result) == null) {
-                completed.countDown();
-            }
+        private int pending() {
+            return expectedTaskIds.size() - results.size();
         }
 
         private boolean isComplete() {
-            return completed.getCount() == 0;
-        }
-
-        private void await() throws InterruptedException {
-            completed.await();
+            return pending() == 0;
         }
 
         private List<WorkerResult> getResults() {
-            List<WorkerResult> orderedResults = new ArrayList<>();
-
+            List<WorkerResult> ordered = new ArrayList<>();
             for (String taskId : taskIds) {
                 WorkerResult result = results.get(taskId);
                 if (result != null) {
-                    orderedResults.add(result);
+                    ordered.add(result);
                 }
             }
-
-            return List.copyOf(orderedResults);
+            return List.copyOf(ordered);
         }
     }
 }

@@ -11,6 +11,7 @@ import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageResponse;
 import software.amazon.awssdk.services.sqs.model.GetQueueUrlRequest;
 import software.amazon.awssdk.services.sqs.model.GetQueueUrlResponse;
+import software.amazon.awssdk.services.sqs.model.MessageSystemAttributeName;
 import software.amazon.awssdk.services.sqs.model.QueueAttributeName;
 import software.amazon.awssdk.services.sqs.model.QueueDoesNotExistException;
 import software.amazon.awssdk.services.sqs.model.QueueNameExistsException;
@@ -63,13 +64,17 @@ public class SqsQueueServiceTest {
             return SendMessageResponse.builder().build();
         }
 
+             String receiveCount = null; 
         @Override
         public ReceiveMessageResponse receiveMessage(ReceiveMessageRequest r) {
             lastReceive = r;
-            return ReceiveMessageResponse.builder()
-                    .messages(software.amazon.awssdk.services.sqs.model.Message.builder()
-                            .body("hello").receiptHandle("h-1").build())
-                    .build();
+            var message = software.amazon.awssdk.services.sqs.model.Message.builder()
+                    .body("hello").receiptHandle("h-1");
+            if (receiveCount != null) {
+                message.attributes(java.util.Map.of(
+                        MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT, receiveCount));
+            }
+            return ReceiveMessageResponse.builder().messages(message.build()).build();
         }
 
         @Override
@@ -131,5 +136,21 @@ public class SqsQueueServiceTest {
     @Test(expected = IllegalArgumentException.class)
     public void waitAboveSqsLimitIsRejected() {
         queues.receive("https://sqs.fake/q", 1, 21);
+    }
+    
+    @Test
+    public void receiveAsksSqsHowManyTimesTheMessageWasReceived() {
+        fake.receiveCount = "4";
+
+        List<QueueService.Received> got = queues.receive("https://sqs.fake/q", 1, 0);
+
+        assertTrue(fake.lastReceive.messageSystemAttributeNames()
+                .contains(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT));
+        assertEquals(4, got.get(0).receiveCount());
+    }
+
+    @Test
+    public void missingReceiveCountMeansFirstTime() {
+        assertEquals(1, queues.receive("https://sqs.fake/q", 1, 0).get(0).receiveCount());
     }
 }
