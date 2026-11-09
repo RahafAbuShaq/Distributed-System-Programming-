@@ -22,7 +22,13 @@ public class Manager {
     private final ConcurrentMap<String, JobProgress> jobs
             = new ConcurrentHashMap<>();
 
+       // Local mode: track the job AND put its tasks in the in-memory queue.
     public void submitJob(String jobId, List<String> imageUrls) {
+        workerTasks.addAll(registerJob(jobId, imageUrls));
+    }
+
+    // Cloud mode: only track the job. The caller sends the tasks to SQS.
+    public List<WorkerTask> registerJob(String jobId, List<String> imageUrls) {
         List<WorkerTask> tasks = createTasks(jobId, imageUrls);
 
         JobProgress progress = new JobProgress(tasks);
@@ -30,7 +36,17 @@ public class Manager {
             throw new IllegalArgumentException("Job ID already exists: " + jobId);
         }
 
-        workerTasks.addAll(tasks);
+        return tasks;
+    }
+
+    // Free memory after the job's summary was sent to the client.
+    public void removeJob(String jobId) {
+        jobs.remove(jobId);
+    }
+
+    // How many clients are being served now (for manager-clients-n and terminate).
+    public int activeJobCount() {
+        return jobs.size();
     }
 
     public WorkerTask takeNextTask() throws InterruptedException {
