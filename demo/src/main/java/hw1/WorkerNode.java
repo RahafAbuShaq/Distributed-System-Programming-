@@ -8,14 +8,13 @@ import java.util.function.Function;
 public class WorkerNode {
 
     static final int WAIT_SECONDS = 20;           // SQS long polling maximum
-    static final int MAX_FAILURES_IN_A_ROW = 10;  
-    static final int MAX_ATTEMPTS = 3;            
+    static final int MAX_FAILURES_IN_A_ROW = 10;  // e.g. the queue was deleted -> stop
+    static final int MAX_ATTEMPTS = 3;            // tries per image before reporting an error
 
     private final QueueService queues;
     private final String tasksQueue;
     private final String resultsQueue;
     private final Function<WorkerTask, WorkerResult> processor;
-    private volatile boolean running = true;
 
     long pauseMillis = 1000; // wait after a failure (grows each time); tests set 0
 
@@ -28,10 +27,11 @@ public class WorkerNode {
         this.processor = processor;
     }
 
-    // Survives short network/SQS problems; gives up after many failures in a row.
+    // Runs until the manager terminates this machine. Survives short network/SQS problems;
+    // gives up after many failures in a row (e.g. the queue was deleted).
     public void run() {
         int failuresInARow = 0;
-        while (running && !Thread.currentThread().isInterrupted()) {
+        while (!Thread.currentThread().isInterrupted()) {
             try {
                 handleOne(WAIT_SECONDS);
                 failuresInARow = 0;
@@ -49,10 +49,6 @@ public class WorkerNode {
                 }
             }
         }
-    }
-
-    public void stop() {
-        running = false;
     }
 
     // Handles at most one message. Returns false if the queue was empty.
@@ -79,17 +75,18 @@ public class WorkerNode {
             return true;
         }
 
-              WorkerTask task = ocrTask.task();
+        WorkerTask task = ocrTask.task();
         WorkerResult result;
         if (msg.receiveCount() > MAX_ATTEMPTS) {
-          
+            // Poison message: this image already stalled or killed workers MAX_ATTEMPTS times.
+            // Report it as an error so the job can finish, instead of retrying forever.
             result = WorkerResult.failure(task.jobId(), task.taskId(), task.imageUrl(),
                     "Gave up after " + MAX_ATTEMPTS + " attempts (the image stalls or crashes workers)");
         } else {
             try {
                 result = processor.apply(task);
             } catch (Exception | Error e) {
-              
+                // Recover: report the error to the manager and continue (PDF requirement).
                 result = WorkerResult.failure(task.jobId(), task.taskId(), task.imageUrl(),
                         Worker.shortDescription(e));
             }

@@ -25,7 +25,12 @@ public class CloudClientTest {
             return List.copyOf(managers);
         }
 
+               boolean failLaunch = false; // pretend the 19-instance limit is reached
+
         public String launchManager(String managerId) {
+            if (failLaunch) {
+                throw new IllegalStateException("Instance limit (19) reached, cannot start a manager");
+            }
             launched.add(managerId);
             managers.add(new ManagerInfo("i-" + managerId, managerId, 0));
             return "i-" + managerId;
@@ -204,5 +209,20 @@ public class CloudClientTest {
     @Test(expected = IllegalArgumentException.class)
     public void zeroWorkerFilesIsRejected() throws Exception {
         client.run(input, html, 2, 0, false);
+    }
+    
+    @Test
+    public void failedManagerLaunchLeavesNoQueueBehind() throws Exception {
+        locator.failLaunch = true; // no manager is running and there is no room for a new one
+
+        try {
+            client.run(input, html, 2, 1, false);
+            fail("expected IllegalStateException");
+        } catch (IllegalStateException expected) {
+            // the user gets a clear error
+        }
+
+        // Only the queue from setUp is left: no orphan manager queue and no reply queue.
+        assertEquals(java.util.Set.of(m1Requests), sqs.queueNames());
     }
 }

@@ -111,7 +111,17 @@ public class CloudClient {
         // Queue first: the request can wait in it while the new machine boots.
         String queue = queues.createQueue(CloudNames.managerRequestsQueue(managerId),
                 CloudNames.REQUESTS_VISIBILITY_SECONDS);
-        locator.launchManager(managerId);
+        try {
+            locator.launchManager(managerId);
+        } catch (RuntimeException e) {
+            // The machine could not start (e.g. the 19-instance limit): do not leave its queue behind.
+            try {
+                queues.deleteQueue(queue);
+            } catch (RuntimeException ignored) {
+                // best effort
+            }
+            throw e;
+        }
         System.out.println("Started a new manager " + managerId);
         return new ManagerChoice(managerId, queue);
     }

@@ -80,6 +80,11 @@ public class InMemoryQueueService implements QueueService {
     int messageCount(String queueId) {
         return queue(queueId).size();
     }
+    
+    // For tests: names of all queues that exist now.
+    java.util.Set<String> queueNames() {
+        return java.util.Set.copyOf(queues.keySet());
+    }
 
     private MemoryQueue queue(String queueId) {
         MemoryQueue q = queues.get(queueId);
