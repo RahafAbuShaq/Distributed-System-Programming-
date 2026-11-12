@@ -35,9 +35,17 @@ public final class BootScripts {
                 + "export OCR_REGION=" + region + "\n"
                 + "export OCR_INSTANCE_TYPE=" + safe(c.instanceType().toString()) + "\n"
                 + "export OCR_INSTANCE_PROFILE=" + safe(c.instanceProfile()) + "\n"
+                + "export DEBIAN_FRONTEND=noninteractive\n"
+                + "apt-get update\n"
+                + "apt-get install -y openjdk-21-jdk-headless curl unzip\n"
+                + "curl -fSL https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o /tmp/awscliv2.zip\n"
+                + "unzip -q /tmp/awscliv2.zip -d /tmp\n"
+                + "/tmp/aws/install\n"
                 + "mkdir -p " + APP_DIR + " && cd " + APP_DIR + "\n"
                 + "aws s3 cp s3://" + bucket + "/" + CloudConfig.JAR_KEY + " app.jar --region " + region + "\n"
-                + "java -cp app.jar " + mainClass + " " + managerId + " > " + log + ".log 2>&1\n"
+                + "java -cp app.jar " + mainClass + " " + managerId + " 2>&1 | tee " + log + ".log /dev/console\n"
+                + "aws s3 cp " + log + ".log s3://" + bucket + "/jobs/debug/" + log + "-" + managerId
+                + "-$(hostname).log --region " + region + " || true\n"
                 + "shutdown -h now\n";
     }
 

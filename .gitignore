@@ -17,3 +17,7 @@ credentials
 Thumbs.db
 .idea/
 *.iml
+
+
+#environment variables
+/.env
