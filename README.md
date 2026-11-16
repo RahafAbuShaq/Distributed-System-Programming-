@@ -15,11 +15,14 @@ A Java application that distributes image OCR jobs across manager and worker pro
 Create a local `.env` file with the AWS settings required by the application. Do not commit this file or put credentials in this README.
 
 ```env
+AWS_ACCESS_KEY_ID=your-key-id
+AWS_SECRET_ACCESS_KEY=your-key
+AWS_SESSION_TOKEN=your-token
 OCR_BUCKET=your-bucket-name
 OCR_AMI=ami-your-image-id
 OCR_REGION=your-aws-region
-OCR_INSTANCE_TYPE=your-instance-type
-OCR_INSTANCE_PROFILE=your-instance-profile
+```
+
 
 ## Running the Application in VS Code
 
