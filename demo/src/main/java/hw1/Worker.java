@@ -21,10 +21,10 @@ public class Worker {
     public WorkerResult processImage(String jobId, String taskId, String imageUrl) {
         File tempImage = null;
         try {
-            byte[] bytes = downloader.download(imageUrl);
-            BufferedImage image = ImageIO.read(new ByteArrayInputStream(bytes));
+            ImageDownloader.DownloadResponse response = downloader.downloadResponse(imageUrl);
+            BufferedImage image = ImageIO.read(new ByteArrayInputStream(response.bytes()));
             if (image == null) {
-                throw new IOException("URL did not return a supported image");
+                throw new IOException("URL did not return a supported image (" + response.responseDetails() + ")");
             }
 
             tempImage = File.createTempFile("dsp-image-", ".png");

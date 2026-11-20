@@ -11,6 +11,7 @@ hw1\Message$JobDone.class
 hw1\QueueService.class
 hw1\SqsQueueService.class
 hw1\LocalApplication.class
+hw1\ImageDownloader$DownloadResponse.class
 hw1\CloudConfig.class
 hw1\Message$JobRejected.class
 hw1\OcrService.class

@@ -33,7 +33,7 @@
             "request": "launch",
             "mainClass": "hw1.LocalApplication",
             "projectName": "demo",
-            "args": "cloud-test.txt output-cloud-terminate.html 2 2 terminate",
+            "args": "cloud-test.txt output.html 2 2 terminate",
             "envFile": "${workspaceFolder}/.env"
         },
         //for conc:

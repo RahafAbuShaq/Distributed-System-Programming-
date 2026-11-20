@@ -81,7 +81,7 @@ The manager starts workers based on the number of pending tasks and `worker-file
 - Region: us-east-1
 - `manager-clients-n`: 2
 - `worker-files-n`: 2
-- Run time: 183S
-- Result: 9 successful OCR results and 15 error rows
+- Run time: 138S
+- Result: 12 successful OCR results and 12 error rows
 
-The included run for `cloud-test.txt` has 24 result entries: 9 OCR results and 15 error rows. 
+The included run for `cloud-test.txt` has 24 result entries: 12 OCR results and 12 error rows. 
